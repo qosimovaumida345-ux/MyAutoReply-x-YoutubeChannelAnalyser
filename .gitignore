@@ -36,6 +36,12 @@ scratch/
 scratch*
 */scratch/*
 
+# Database Backups (NEVER commit production data)
+backups/
+*.sql
+*.sql.gz
+*.dump
+
 # Frontend dependencies
 node_modules/
 

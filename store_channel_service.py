@@ -670,39 +670,59 @@ async def check_and_notify_abandoned_carts(client: Client) -> int:
 
 # ==================== AVTOPILOT SIKLI (KUNLIK XILMA-XIL POSTING) ====================
 
+_LAST_PROMO_MEM_TS: float = 0.0
+
+
+def _read_last_promo_state() -> tuple[bool, float]:
+    """DB jonli ekanini tekshirgan holda oxirgi kunlik promo vaqtini qaytarish."""
+    from database import get_db, get_bot_config, is_db_in_cooldown
+
+    if is_db_in_cooldown():
+        return False, _LAST_PROMO_MEM_TS
+    conn = get_db()
+    if not conn:
+        return False, _LAST_PROMO_MEM_TS
+    conn.close()
+    raw = get_bot_config("store_channel_last_promo_time")
+    try:
+        db_ts = float(raw) if raw else 0.0
+    except Exception:
+        db_ts = 0.0
+    return True, max(_LAST_PROMO_MEM_TS, db_ts)
+
+
 async def run_channel_autopilot(client: Client):
     """
     Kunlik kanal avtopiloti:
     - Har 24 soatda takrorlanmaydigan yangi mavzu va custom emojilar bilan post joylaydi.
-    - Har 5 daqiqada tashlab ketilgan savatlarni tekshiradi.
+    - DB uzilib qolsa kanalga ketma-ket spam post yubormaydi.
     """
+    global _LAST_PROMO_MEM_TS
     logger.info("Mono Deck Studio kanal avtopilot xizmati ishga tushirildi...")
     await asyncio.sleep(60)
 
     import time
-    from database import get_bot_config, set_bot_config
+    from database import set_bot_config, is_db_in_cooldown
 
     MIN_PROMO_INTERVAL_SECONDS = 24 * 3600
 
     while True:
         try:
-            await check_and_notify_abandoned_carts(client)
+            if not is_db_in_cooldown():
+                await check_and_notify_abandoned_carts(client)
 
-            last_promo_str = await asyncio.to_thread(get_bot_config, "store_channel_last_promo_time")
-            try:
-                last_promo_time = float(last_promo_str) if last_promo_str else 0.0
-            except Exception:
-                last_promo_time = 0.0
+            db_ok, last_promo_time = await asyncio.to_thread(_read_last_promo_state)
+            if db_ok:
+                now = time.time()
+                if (now - last_promo_time) >= MIN_PROMO_INTERVAL_SECONDS:
+                    sent = await send_channel_promo(client, promo_index=None)
+                    if sent:
+                        _LAST_PROMO_MEM_TS = now
+                        await asyncio.to_thread(set_bot_config, "store_channel_last_promo_time", str(now))
 
-            now = time.time()
-            if (now - last_promo_time) >= MIN_PROMO_INTERVAL_SECONDS:
-                sent = await send_channel_promo(client, promo_index=None)
-                if sent:
-                    await asyncio.to_thread(set_bot_config, "store_channel_last_promo_time", str(now))
-
-            await asyncio.sleep(300)
+            await asyncio.sleep(1800)
         except asyncio.CancelledError:
             break
         except Exception as e:
             logger.error(f"run_channel_autopilot sikl xatosi: {e}")
-            await asyncio.sleep(60)
+            await asyncio.sleep(300)

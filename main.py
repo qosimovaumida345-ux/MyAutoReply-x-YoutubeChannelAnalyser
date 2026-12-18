@@ -276,9 +276,13 @@ async def run_worker_queue(bot_client=None):
 #      keyinroq bo'shagan har qanday worker/streamer (poll orqali) yoki
 #      keyingi dispatch chaqiruvi uni oladi.
 
+_autopost_wakeup_event = asyncio.Event()
+
+
 async def dispatch_or_run_autopost(task_id):
     """ROLE=main: yangi yaratilgan autopost task_id ni marshrutlaydi."""
     from config import WORKER_URLS, MAIN_MAX_CONCURRENT_TASKS
+    _autopost_wakeup_event.set()
 
     sent = await _dispatch_task_to_remote(WORKER_URLS, task_id, "autopost")
     if sent:
@@ -327,43 +331,56 @@ async def _run_main_autopost_task(task):
 
 
 async def _poll_pending_autopost_tasks_loop():
-    """ROLE=main: bazada 'pending' holatida turgan autopost vazifalarini (masalan, #1) avtomatik ishga tushiradi."""
-    await asyncio.sleep(5)
+    """ROLE=main: bazada 'pending' holatida turgan autopost vazifalarini moslashuvchan interval bilan tekshiradi."""
+    await asyncio.sleep(10)
     try:
-        from database import reset_stale_autopost_tasks
-        reset_stale_autopost_tasks(15)
+        from database import reset_stale_autopost_tasks, is_db_in_cooldown
+        if not is_db_in_cooldown():
+            reset_stale_autopost_tasks(15)
     except Exception:
         pass
 
+    idle_wait = 45
     while True:
+        found_pending = False
         try:
-            from database import get_pending_tasks
-            pending = await asyncio.to_thread(get_pending_tasks)
-            for t in (pending or []):
-                if str(t.get("status", "")).lower() == "pending":
-                    tid = t.get("id")
-                    if tid:
-                        await dispatch_or_run_autopost(tid)
-                        break
+            from database import get_pending_tasks, is_db_in_cooldown
+            if not is_db_in_cooldown():
+                pending = await asyncio.to_thread(get_pending_tasks)
+                for t in (pending or []):
+                    if str(t.get("status", "")).lower() == "pending":
+                        tid = t.get("id")
+                        if tid:
+                            found_pending = True
+                            await dispatch_or_run_autopost(tid)
+                            break
         except Exception as e:
             print(f"[autopost-poller] xato: {e}")
-        await asyncio.sleep(12)
+
+        idle_wait = 15 if found_pending else min(900, max(60, idle_wait * 2))
+        _autopost_wakeup_event.clear()
+        try:
+            await asyncio.wait_for(_autopost_wakeup_event.wait(), timeout=idle_wait)
+            idle_wait = 15
+        except asyncio.TimeoutError:
+            pass
 
 
 async def _fake_user_cleanup_loop():
-    """Har 10 daqiqada bazadagi soxta/test user ID larni xavfsiz tozalaydi (haqiqiy userlarga tegmaydi)."""
-    await asyncio.sleep(30)
+    """Har 6 soatda bazadagi soxta/test user ID larni xavfsiz tozalaydi (haqiqiy userlarga tegmaydi)."""
+    await asyncio.sleep(120)
     while True:
         try:
-            from database import purge_fake_and_test_users
-            from config import BOT_TOKEN
-            tok = (os.getenv("BOT_TOKEN") or BOT_TOKEN or "").strip()
-            res = await asyncio.to_thread(purge_fake_and_test_users, tok, False)
-            if res.get("deleted_ids"):
-                print(f"[fake-user-cleaner] O'chirilgan soxta ID lar: {res['deleted_ids']} (himoyalangan={res.get('protected_skipped')})")
+            from database import purge_fake_and_test_users, is_db_in_cooldown
+            if not is_db_in_cooldown():
+                from config import BOT_TOKEN
+                tok = (os.getenv("BOT_TOKEN") or BOT_TOKEN or "").strip()
+                res = await asyncio.to_thread(purge_fake_and_test_users, tok, False)
+                if res.get("deleted_ids"):
+                    print(f"[fake-user-cleaner] O'chirilgan soxta ID lar: {res['deleted_ids']} (himoyalangan={res.get('protected_skipped')})")
         except Exception as e:
             print(f"[fake-user-cleaner] xato: {e}")
-        await asyncio.sleep(600)
+        await asyncio.sleep(21600)
 
 
 async def dispatch_or_run_stream(task_id):
@@ -6450,6 +6467,12 @@ async def main():
                     print("🚀 Telegram Marketplace 300s Background Stock Refresher ishga tushirildi.")
                 except Exception as mp_err:
                     print(f"Marketplace Refresher startup error: {mp_err}")
+                try:
+                    from db_backup_service import run_auto_backup_daemon
+                    asyncio.create_task(run_auto_backup_daemon(bot))
+                    print("🛡 Telegram Cloud Auto-Backup Daemon ishga tushirildi (har 12 soatda).")
+                except Exception as bk_err:
+                    print(f"Auto-Backup daemon startup error: {bk_err}")
 
 
 

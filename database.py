@@ -5902,6 +5902,7 @@ def set_bot_config(key: str, val: str) -> bool:
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
         """, (key, str(val)))
         conn.commit()
+        _set_cached(f"cfg_{key}", str(val), 600)
         return True
     except Exception as e:
         conn.rollback()

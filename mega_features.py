@@ -161,15 +161,21 @@ _nft_watcher_started = False
 
 
 async def poll_pending_nft_mints(bot_client):
-    """Har 15 soniyada kutilayotgan (pending_mint) NFT larni tekshirib, foydalanuvchiga xabar yuborish"""
+    """Kutilayotgan (pending_mint) NFT larni moslashuvchan interval bilan tekshirish (bo'sh navbatda DB uxlaydi)."""
     logger.info("NFT Mint Poller ishga tushdi...")
-    await asyncio.sleep(20)
+    await asyncio.sleep(45)
+    idle_wait = 30
     while True:
         try:
-            await asyncio.sleep(15)
+            await asyncio.sleep(idle_wait)
+            if db.is_db_in_cooldown():
+                idle_wait = min(900, max(60, idle_wait * 2))
+                continue
             pending = await asyncio.to_thread(db.get_pending_nft_mints)
             if not pending:
+                idle_wait = min(900, max(60, idle_wait * 2))
                 continue
+            idle_wait = 20
             for item in pending:
                 item_id = item["id"]
                 nft_addr = item.get("nft_address", "")
@@ -200,7 +206,7 @@ async def poll_pending_nft_mints(bot_client):
                         logger.warning(f"NFT mint notify xatosi (user {buyer_id}): {send_err}")
         except Exception as e:
             logger.error(f"poll_pending_nft_mints xatosi: {e}")
-            await asyncio.sleep(15)
+            idle_wait = min(900, max(60, idle_wait * 2))
 
 
 def start_nft_watcher_task(bot_client):
@@ -1001,6 +1007,25 @@ def load_mega_features(bot: Client):
 
         ok, res = admin_create_promo(code, bonus, limit)
         await message.reply_text(res)
+
+    @bot.on_message(filters.command("backup") & filters.private)
+    async def admin_backup_cmd(client, message: Message):
+        uid = message.from_user.id if message.from_user else 0
+        if uid != OWNER_ID and not db.is_bot_admin(uid):
+            await message.reply_text(f"{ce('ERROR')} Bu buyruq faqat administratorlar uchun.")
+            return
+        status_msg = await message.reply_text(f"{ce('WAIT')} Baza to'liq zaxiralanmoqda (.json.gz snapshot)...")
+        from db_backup_service import send_telegram_db_backup
+        res = await send_telegram_db_backup(client, chat_id=message.chat.id, reason="manual")
+        if res.get("ok"):
+            await status_msg.edit_text(
+                f"{ce('SUCCESS')} <b>Cloud backup yuborildi!</b>\n\n"
+                f"• Jadvallar: <code>{res.get('table_count')}</code>\n"
+                f"• Jami satrlar: <code>{res.get('total_rows', 0):,}</code>\n"
+                f"• Fayl: <code>{res.get('filename')}</code>"
+            )
+        else:
+            await status_msg.edit_text(f"{ce('ERROR')} Backup xatosi: {res.get('error', 'Nomaʼlum xatolik')}")
 
     def _redeem_code_unified(uid: int, raw_code: str) -> str:
         """Promokod va sovg'a vaucherlarini (GIFT-*) yagona /redeem oqimida faollashtirish."""

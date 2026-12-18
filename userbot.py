@@ -1,4 +1,6 @@
+import ast
 import asyncio
+import codecs
 import random
 import json
 import re
@@ -24,16 +26,200 @@ from config import (
     AI_SYSTEM_PROMPT, OWNER_ID
 )
 
-# ==================== SETTINGS ====================
-auto_reply_enabled = True
+# ==================== SETTINGS (DB-BACKED) ====================
+auto_reply_enabled = False
 gif_enabled = True
 reactions_enabled = True
 blacklisted_users = set()
 whitelisted_users = set()
+custom_userbot_prompt = ""
 chat_history = {}
 MAX_HISTORY = 20
 message_counter = {}     # {user_id: count} — har bir userning xabar sanagichi
 reply_threshold = {}     # {user_id: threshold} — nechta xabardan keyin javob berish (3-4 random)
+
+_FALLBACK_HUMAN_REPLIES = (
+    "Hozir biroz bandman, sal turib yozaman 😊",
+    "Xabaringni ko'rdim, ozgina kutgin hozir javob beraman 👍",
+    "Tushunarli, saldan keyin batafsil yozaman 🙌",
+)
+
+
+def _parse_bool_flag(raw, default: bool) -> bool:
+    if raw is None:
+        return default
+    low = str(raw).strip().lower()
+    if low in ("true", "1", "on", "yes", "ha", "yoqilgan"):
+        return True
+    if low in ("false", "0", "off", "no", "yoq", "ochirilgan"):
+        return False
+    return default
+
+
+def save_userbot_setting(key: str, value: str) -> bool:
+    """Persist userbot setting to PostgreSQL bot_config so restarts never reset it."""
+    try:
+        from database import set_bot_config
+        return bool(set_bot_config(key, str(value)))
+    except Exception as exc:
+        print(f"[userbot] Setting saqlashda xato ({key}): {exc}")
+        return False
+
+
+def load_userbot_settings_from_db() -> dict:
+    """Load persistent userbot state from bot_config; defaults auto_reply_enabled to False."""
+    global auto_reply_enabled, gif_enabled, reactions_enabled, blacklisted_users, custom_userbot_prompt
+    try:
+        from database import get_bot_config, is_db_in_cooldown
+        if not is_db_in_cooldown():
+            raw_ar = get_bot_config("userbot_auto_reply_enabled")
+            raw_gif = get_bot_config("userbot_gif_enabled")
+            raw_react = get_bot_config("userbot_reactions_enabled")
+            raw_bl = get_bot_config("userbot_blacklist")
+            raw_prompt = get_bot_config("userbot_custom_prompt")
+
+            auto_reply_enabled = _parse_bool_flag(raw_ar, default=False)
+            gif_enabled = _parse_bool_flag(raw_gif, default=True)
+            reactions_enabled = _parse_bool_flag(raw_react, default=True)
+            if raw_prompt is not None:
+                custom_userbot_prompt = str(raw_prompt)
+            if raw_bl:
+                try:
+                    parsed_bl = json.loads(raw_bl)
+                    if isinstance(parsed_bl, list):
+                        blacklisted_users = {int(x) for x in parsed_bl if str(x).lstrip("-").isdigit()}
+                except Exception:
+                    pass
+    except Exception as exc:
+        print(f"[userbot] Bazadan sozlamalarni o'qishda xato: {exc}")
+    return {
+        "auto_reply_enabled": auto_reply_enabled,
+        "gif_enabled": gif_enabled,
+        "reactions_enabled": reactions_enabled,
+        "blacklisted_count": len(blacklisted_users),
+        "has_custom_prompt": bool(custom_userbot_prompt),
+    }
+
+
+def _strip_code_fences(raw: str) -> str:
+    txt = str(raw or "").strip()
+    txt = re.sub(r"^\s*```(?:json|JSON)?\s*\n?", "", txt)
+    txt = re.sub(r"\n?\s*```\s*$", "", txt)
+    return txt.strip()
+
+
+def _looks_like_json_payload(text: str) -> bool:
+    s = _strip_code_fences(text)
+    if not s:
+        return True
+    if s.startswith("{") or s.startswith("["):
+        return True
+    low = s.lower()
+    schema_markers = ('"should_send_gif"', '"gif_keyword"', '"is_spam"', '"reply":', "'should_send_gif'", "'gif_keyword'", "'is_spam'", "'reply':")
+    return any(marker in low for marker in schema_markers)
+
+
+def _try_parse_json_dict(raw_str: str) -> dict | None:
+    cleaned = _strip_code_fences(raw_str)
+    candidates = [cleaned]
+    m = re.search(r"\{[\s\S]*\}", cleaned)
+    if m:
+        candidates.append(m.group())
+    for cand in candidates:
+        fixed = re.sub(r",\s*([}\]])", r"\1", cand)
+        for attempt in (cand, fixed):
+            try:
+                loaded = json.loads(attempt)
+                if isinstance(loaded, list) and loaded and isinstance(loaded[0], dict):
+                    return loaded[0]
+                if isinstance(loaded, dict):
+                    return loaded
+            except Exception:
+                pass
+            try:
+                loaded = ast.literal_eval(attempt)
+                if isinstance(loaded, list) and loaded and isinstance(loaded[0], dict):
+                    return loaded[0]
+                if isinstance(loaded, dict):
+                    return loaded
+            except Exception:
+                pass
+    return None
+
+
+def _extract_reply_from_truncated_json(raw_str: str) -> str:
+    cleaned = _strip_code_fences(raw_str)
+    for pattern in (
+        r'"(?:reply|text|message|response|answer)"\s*:\s*"((?:[^"\\]|\\.)*)"',
+        r"'(?:reply|text|message|response|answer)'\s*:\s*'((?:[^'\\]|\\.)*)'",
+    ):
+        m = re.search(pattern, cleaned, flags=re.DOTALL)
+        if m:
+            captured = m.group(1)
+            try:
+                if pattern.startswith('"'):
+                    return json.loads(f'"{captured}"').strip()
+                return codecs.decode(captured, "unicode_escape").strip()
+            except Exception:
+                return captured.replace('\\"', '"').replace("\\n", "\n").strip()
+    return ""
+
+
+def _sanitize_reply_text(raw: Any, depth: int = 0) -> str:
+    if depth >= 6:
+        return ""
+    if isinstance(raw, dict):
+        for key in ("reply", "text", "message", "response", "answer"):
+            if key in raw and raw[key]:
+                return _sanitize_reply_text(raw[key], depth + 1)
+        return ""
+    txt = _strip_code_fences(str(raw or ""))
+    if not txt:
+        return ""
+    if txt.startswith("{") or txt.startswith("[") or '"reply"' in txt or "'reply'" in txt:
+        parsed = _try_parse_json_dict(txt)
+        if isinstance(parsed, dict):
+            return _sanitize_reply_text(parsed, depth + 1)
+        extracted = _extract_reply_from_truncated_json(txt)
+        if extracted and not _looks_like_json_payload(extracted):
+            return extracted
+    if _looks_like_json_payload(txt):
+        return ""
+    return txt
+
+
+def parse_ai_response(response_text: str) -> dict:
+    """AI javobini JSON dan xavfsiz parse qilish (hech qachon xom JSON qaytarmaydi)."""
+    raw_str = str(response_text or "").strip()
+    data = _try_parse_json_dict(raw_str)
+    if isinstance(data, dict):
+        reply = _sanitize_reply_text(data)
+        if not reply:
+            reply = _extract_reply_from_truncated_json(raw_str)
+        if not reply or _looks_like_json_payload(reply):
+            reply = random.choice(_FALLBACK_HUMAN_REPLIES)
+        return {
+            "reply": reply,
+            "mood": str(data.get("mood") or "neutral"),
+            "should_send_gif": bool(data.get("should_send_gif", False)),
+            "gif_keyword": str(data.get("gif_keyword") or ""),
+            "is_spam": bool(data.get("is_spam", False)),
+        }
+
+    extracted = _extract_reply_from_truncated_json(raw_str)
+    clean_text = extracted or _sanitize_reply_text(raw_str)
+    if not clean_text or _looks_like_json_payload(clean_text):
+        clean_text = random.choice(_FALLBACK_HUMAN_REPLIES)
+
+    is_spam = bool(re.search(r'"is_spam"\s*:\s*true\b', raw_str, flags=re.IGNORECASE))
+    mood_m = re.search(r'"mood"\s*:\s*"([a-zA-Z_]+)"', raw_str)
+    return {
+        "reply": clean_text,
+        "mood": mood_m.group(1) if mood_m else "neutral",
+        "should_send_gif": False,
+        "gif_keyword": "",
+        "is_spam": is_spam,
+    }
 
 TEMP_DIR = tempfile.gettempdir()
 
@@ -80,7 +266,9 @@ def create_userbot():
     if not SESSION_STRING:
         print("SESSION_STRING topilmadi! Avval session_generator.py ni ishga tushiring.")
         return None
-    
+
+    load_userbot_settings_from_db()
+
     app = Client(
         "auto_reply_userbot",
         api_id=API_ID,
@@ -92,19 +280,25 @@ def create_userbot():
     
     @app.on_message(filters.me & filters.command("ar", prefixes="."))
     async def toggle_auto_reply(client, message):
-        """Avto-javobni yoqish/o'chirish"""
+        """Avto-javobni yoqish/o'chirish va bazaga saqlash"""
         global auto_reply_enabled
         args = message.text.split()
         if len(args) > 1:
-            if args[1].lower() == "on":
+            cmd = args[1].lower()
+            if cmd == "on":
                 auto_reply_enabled = True
-                await message.edit_text("Auto-javob YOQILDI! Endi AI javob beradi")
-            elif args[1].lower() == "off":
+                saved = await asyncio.to_thread(save_userbot_setting, "userbot_auto_reply_enabled", "true")
+                suffix = " (bazaga saqlandi)" if saved else " (xotirada)"
+                await message.edit_text(f"Auto-javob YOQILDI! Endi AI javob beradi{suffix}")
+            elif cmd == "off":
                 auto_reply_enabled = False
-                await message.edit_text("Auto-javob O'CHIRILDI!")
+                saved = await asyncio.to_thread(save_userbot_setting, "userbot_auto_reply_enabled", "false")
+                suffix = " (bazaga saqlandi)" if saved else " (xotirada)"
+                await message.edit_text(f"Auto-javob O'CHIRILDI!{suffix}")
             else:
                 await message.edit_text("Foydalanish: .ar on yoki .ar off")
         else:
+            await asyncio.to_thread(load_userbot_settings_from_db)
             status = "YOQILGAN" if auto_reply_enabled else "O'CHIRILGAN"
             await message.edit_text(f"Auto-javob holati: {status}")
     
@@ -115,6 +309,7 @@ def create_userbot():
         args = message.text.split()
         if len(args) > 1:
             gif_enabled = args[1].lower() == "on"
+            await asyncio.to_thread(save_userbot_setting, "userbot_gif_enabled", "true" if gif_enabled else "false")
             status = "YOQILDI" if gif_enabled else "O'CHIRILDI"
             await message.edit_text(f"GIF yuborish {status}")
         else:
@@ -128,6 +323,7 @@ def create_userbot():
         args = message.text.split()
         if len(args) > 1:
             reactions_enabled = args[1].lower() == "on"
+            await asyncio.to_thread(save_userbot_setting, "userbot_reactions_enabled", "true" if reactions_enabled else "false")
             status = "YOQILDI" if reactions_enabled else "O'CHIRILDI"
             await message.edit_text(f"Reaksiyalar {status}")
         else:
@@ -141,6 +337,7 @@ def create_userbot():
             try:
                 uid = int(args[1])
                 blacklisted_users.add(uid)
+                await asyncio.to_thread(save_userbot_setting, "userbot_blacklist", json.dumps(sorted(blacklisted_users)))
                 await message.edit_text(f"{uid} bloklandi")
             except ValueError:
                 await message.edit_text("Noto'g'ri ID")
@@ -154,6 +351,7 @@ def create_userbot():
             try:
                 uid = int(args[1])
                 blacklisted_users.discard(uid)
+                await asyncio.to_thread(save_userbot_setting, "userbot_blacklist", json.dumps(sorted(blacklisted_users)))
                 await message.edit_text(f"{uid} blokdan chiqarildi")
             except ValueError:
                 await message.edit_text("Noto'g'ri ID")
@@ -179,6 +377,7 @@ def create_userbot():
     @app.on_message(filters.me & filters.command("arstatus", prefixes="."))
     async def status_cmd(client, message):
         """Bot holati"""
+        await asyncio.to_thread(load_userbot_settings_from_db)
         ar = "ON" if auto_reply_enabled else "OFF"
         gf = "ON" if gif_enabled else "OFF"
         rc = "ON" if reactions_enabled else "OFF"
@@ -196,14 +395,16 @@ def create_userbot():
     
     @app.on_message(filters.me & filters.command("arsetprompt", prefixes="."))
     async def set_prompt(client, message):
-        """AI promptini o'zgartirish"""
+        """AI promptini o'zgartirish va bazaga saqlash"""
+        global custom_userbot_prompt
         args = message.text.split(maxsplit=1)
         if len(args) > 1:
-            global AI_SYSTEM_PROMPT
-            AI_SYSTEM_PROMPT = args[1]
-            await message.edit_text("AI prompt yangilandi!")
+            new_p = "" if args[1].strip().lower() == "reset" else args[1].strip()
+            custom_userbot_prompt = new_p
+            await asyncio.to_thread(save_userbot_setting, "userbot_custom_prompt", new_p)
+            await message.edit_text("AI prompt tozalandi!" if not new_p else "AI prompt bazaga saqlandi!")
         else:
-            await message.edit_text("Foydalanish: .arsetprompt <yangi prompt>")
+            await message.edit_text("Foydalanish: .arsetprompt <yangi prompt> (yoki reset)")
     
     @app.on_message(filters.me & filters.command("arstyle", prefixes="."))
     async def clone_style_command(client, message):
@@ -390,53 +591,29 @@ Mening xabarlarim:
             pass
     
     # ==================== AI JAVOB OLISH ====================
-    
-    def parse_ai_response(response_text):
-        """AI javobini JSON dan parse qilish"""
-        try:
-            # JSON ni topish
-            json_match = re.search(r'\{[\s\S]*\}', response_text)
-            if json_match:
-                data = json.loads(json_match.group())
-                return {
-                    "reply": data.get("reply", response_text),
-                    "mood": data.get("mood", "neutral"),
-                    "should_send_gif": data.get("should_send_gif", False),
-                    "gif_keyword": data.get("gif_keyword", ""),
-                    "is_spam": data.get("is_spam", False),
-                }
-        except (json.JSONDecodeError, AttributeError):
-            pass
-        
-        # JSON parse bo'lmasa, oddiy matn qaytarish
-        return {
-            "reply": response_text.strip(),
-            "mood": "neutral",
-            "should_send_gif": False,
-            "gif_keyword": "",
-        }
-    
+
     async def get_ai_response(user_id, user_name, user_text):
         from config import generate_with_fallback_async
         try:
-            # Suhbat tarixini olish
             if user_id not in chat_history:
                 chat_history[user_id] = []
-            
+
             history = chat_history[user_id]
             history_text = ""
             for msg in history[-8:]:
                 role = "Suhbatdosh" if msg["role"] == "user" else "Men"
                 history_text += f"{role}: {msg['text']}\n"
-            
+
             from database import get_config
-            cloned_style = get_config("ai_cloned_style")
-            
-            style_instruction = ""
+            cloned_style = await asyncio.to_thread(get_config, "ai_cloned_style")
+
+            extra_blocks = ""
+            if custom_userbot_prompt:
+                extra_blocks += f"\nMAXSUS KO'RSATMA:\n{custom_userbot_prompt}\n"
             if cloned_style:
-                style_instruction = f"\nMUHIM: Sen quyidagi yozish uslubini (STYLE) 100% nusxalashing shart. Hech qachon o'zingdan so'z qo'shma, aynan shu uslubda yoz:\n{cloned_style}\n"
-            
-            prompt = f"""{EMOTIONAL_PROMPT}{style_instruction}
+                extra_blocks += f"\nMUHIM: Sen quyidagi yozish uslubini (STYLE) 100% nusxalashing shart. Hech qachon o'zingdan so'z qo'shma, aynan shu uslubda yoz:\n{cloned_style}\n"
+
+            prompt = f"""{EMOTIONAL_PROMPT}{extra_blocks}
 
 Suhbatdoshning ismi: {user_name}
 Suhbat tarixi:
@@ -445,22 +622,20 @@ Suhbat tarixi:
 Suhbatdoshning so'nggi xabari: {user_text}
 
 FAQAT JSON formatida javob ber:"""
-            
+
             response = await generate_with_fallback_async(prompt)
-            
+
             if not response or not response.text:
                 raise Exception("Bo'sh javob")
-            
+
             result = parse_ai_response(response.text)
-            
-            # Tarixga qo'shish
+
             history.append({"role": "user", "text": user_text})
             history.append({"role": "assistant", "text": result["reply"]})
-            
-            # Tarixni cheklash
+
             if len(history) > MAX_HISTORY:
                 chat_history[user_id] = history[-MAX_HISTORY:]
-            
+
             return result
             
         except Exception as e:
@@ -500,7 +675,8 @@ FAQAT JSON formatida javob ber:"""
                     stars = getattr(action.gift, "stars", 50)
                     icon = "star" if stars <= 25 else "champagne"
                 
-                add_received_gift(
+                await asyncio.to_thread(
+                    add_received_gift,
                     sender_tg_id=sender_id,
                     sender_name=sender_name,
                     gift_id=f"rec_gift_{message.id}",
@@ -631,6 +807,8 @@ FAQAT JSON formatida javob ber:"""
         user_id = message.from_user.id
         if user_id in blacklisted_users:
             return
+        if whitelisted_users and user_id not in whitelisted_users:
+            return
         
         try:
             user_name = message.from_user.first_name or "Do'stim"
@@ -684,6 +862,8 @@ FAQAT JSON formatida javob ber:"""
         user_id = message.from_user.id
         if user_id in blacklisted_users:
             return
+        if whitelisted_users and user_id not in whitelisted_users:
+            return
         
         try:
             user_name = message.from_user.first_name or "Do'stim"
@@ -701,33 +881,30 @@ FAQAT JSON formatida javob ber:"""
             
             transcribed_text = None
             try:
-                # Gemini 1.5 Flash (yoki eng yangi model) orqali ovozni matnga aylantirish (RAM tejash)
-                import google.generativeai as genai
-                from config import get_gemini_key
-                genai.configure(api_key=get_gemini_key())
-                
-                audio_file = await asyncio.to_thread(genai.upload_file, voice_path)
-                model = genai.GenerativeModel('gemini-flash-latest')
-                
-                def generate_stt():
-                    return model.generate_content([
-                        audio_file, 
-                        "Transcribe this audio. Return ONLY the transcribed text in its original language, without any extra text, translation, or markdown."
-                    ])
-                
-                result = await asyncio.to_thread(generate_stt)
-                transcribed_text = result.text.strip()
-                print(f"STT: {user_name} -> '{transcribed_text}'")
+                api_key = get_gemini_key()
+                if api_key:
+                    genai.configure(api_key=api_key)
+                    audio_file = await asyncio.to_thread(genai.upload_file, voice_path)
+                    model = genai.GenerativeModel('gemini-flash-latest')
+
+                    def generate_stt():
+                        return model.generate_content([
+                            audio_file,
+                            "Transcribe this audio. Return ONLY the transcribed text in its original language, without any extra text, translation, or markdown."
+                        ])
+
+                    result = await asyncio.to_thread(generate_stt)
+                    transcribed_text = result.text.strip()
+                    print(f"STT: {user_name} -> '{transcribed_text}'")
                 
             except Exception as stt_err:
                 print(f"STT xatosi (Gemini): {stt_err}")
             finally:
                 # Vaqtinchalik faylni o'chirish
                 try:
-                    import os
                     if voice_path and os.path.exists(voice_path):
                         os.remove(voice_path)
-                except:
+                except Exception:
                     pass
             
             await client.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -751,13 +928,10 @@ FAQAT JSON formatida javob ber:"""
                 
                 # Ovozli javob (edge-tts — tekin)
                 from database import get_config
-                import os
-                voice_name = get_config("ai_voice_id") or "uz-UZ-SardorNeural"
+                voice_name = (await asyncio.to_thread(get_config, "ai_voice_id")) or "uz-UZ-SardorNeural"
                 
                 try:
                     await client.send_chat_action(message.chat.id, ChatAction.RECORD_AUDIO)
-                    
-                    import re
                     clean_text = re.sub(r'[^\w\s.,!?\'"()-]', '', reply_text)
                     
                     if clean_text.strip():
@@ -772,7 +946,7 @@ FAQAT JSON formatida javob ber:"""
                             print(f"Voice javob (edge-tts) -> {user_name}: {reply_text}")
                             try:
                                 os.remove(out_path)
-                            except:
+                            except Exception:
                                 pass
                         else:
                             await message.reply_text(reply_text)
@@ -825,6 +999,8 @@ async def run_userbot():
             return
 
         print("[+] Userbot muvaffaqiyatli ishga tushdi!")
+        await asyncio.to_thread(load_userbot_settings_from_db)
+        print(f"[*] Userbot holati (DB): auto_reply={'ON' if auto_reply_enabled else 'OFF'}")
         print("Buyruqlar: .arhelp yozing istalgan chatda")
 
         # Userbot clientni store_channel_service ga uzatish — kanal postlari Premium custom emoji bilan yuboriladi
