@@ -36,4 +36,6 @@ COPY . .
 COPY --from=frontend-builder /build/static/dist ./static/dist
 RUN cp ./static/dist/index.html ./index.html
 
+ENV PYTHONUNBUFFERED=1
+
 CMD ["sh", "-c", "if [ \"$PORT\" = \"8080\" ]; then python worker.py; else python main.py; fi"]

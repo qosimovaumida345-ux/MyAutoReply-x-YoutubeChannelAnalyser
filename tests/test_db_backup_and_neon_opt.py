@@ -229,3 +229,54 @@ def test_no_local_import_shadowing_unboundlocalerror():
                     if name in local_imports and line < local_imports[name]:
                         bugs.append(f"{p}:{node.name}:{name}@{line}<{local_imports[name]}")
     assert not bugs, f"UnboundLocalError local-import shadowing detected: {bugs}"
+
+
+def test_python311_eager_annotations_no_nameerror():
+    """Ensure all type annotations without future-annotations resolve at import time on Python 3.11."""
+    import ast, builtins, glob
+
+    builtin_names = set(dir(builtins))
+    errors = []
+    for p in sorted(glob.glob("*.py") + glob.glob("scripts/*.py")):
+        with open(p, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=p)
+        if any(
+            isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+            for n in tree.body
+        ):
+            continue
+        mod_names = set(builtin_names)
+        for n in tree.body:
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    mod_names.add(a.asname or a.name.split(".")[0])
+            elif isinstance(n, ast.ImportFrom):
+                for a in n.names:
+                    mod_names.add(a.asname or a.name)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                mod_names.add(n.name)
+            elif isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        mod_names.add(t.id)
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                mod_names.add(n.target.id)
+        for node in ast.walk(tree):
+            anns = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                    if arg.annotation:
+                        anns.append(arg.annotation)
+                if node.args.vararg and node.args.vararg.annotation:
+                    anns.append(node.args.vararg.annotation)
+                if node.args.kwarg and node.args.kwarg.annotation:
+                    anns.append(node.args.kwarg.annotation)
+                if node.returns:
+                    anns.append(node.returns)
+            elif isinstance(node, ast.AnnAssign) and node.annotation:
+                anns.append(node.annotation)
+            for ann in anns:
+                for sub in ast.walk(ann):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in mod_names:
+                        errors.append(f"{p}:{sub.lineno}:{sub.id}")
+    assert not errors, f"Python 3.11 eager annotation NameErrors: {errors}"

@@ -276,13 +276,20 @@ async def run_worker_queue(bot_client=None):
 #      keyinroq bo'shagan har qanday worker/streamer (poll orqali) yoki
 #      keyingi dispatch chaqiruvi uni oladi.
 
-_autopost_wakeup_event = asyncio.Event()
+_autopost_wakeup_event = None
+
+
+def _get_autopost_wakeup_event() -> asyncio.Event:
+    global _autopost_wakeup_event
+    if _autopost_wakeup_event is None:
+        _autopost_wakeup_event = asyncio.Event()
+    return _autopost_wakeup_event
 
 
 async def dispatch_or_run_autopost(task_id):
     """ROLE=main: yangi yaratilgan autopost task_id ni marshrutlaydi."""
     from config import WORKER_URLS, MAIN_MAX_CONCURRENT_TASKS
-    _autopost_wakeup_event.set()
+    _get_autopost_wakeup_event().set()
 
     sent = await _dispatch_task_to_remote(WORKER_URLS, task_id, "autopost")
     if sent:
@@ -358,9 +365,10 @@ async def _poll_pending_autopost_tasks_loop():
             print(f"[autopost-poller] xato: {e}")
 
         idle_wait = 15 if found_pending else min(900, max(60, idle_wait * 2))
-        _autopost_wakeup_event.clear()
+        ev = _get_autopost_wakeup_event()
+        ev.clear()
         try:
-            await asyncio.wait_for(_autopost_wakeup_event.wait(), timeout=idle_wait)
+            await asyncio.wait_for(ev.wait(), timeout=idle_wait)
             idle_wait = 15
         except asyncio.TimeoutError:
             pass
@@ -6289,9 +6297,12 @@ async def main():
 
     # 1. MonoDeck Userbot
     if SESSION_STRING:
-        from userbot import run_userbot
-        tasks.append(run_userbot())
-        print(f"🤖 {BRAND_NAME} Userbot qo'shildi")
+        try:
+            from userbot import run_userbot
+            tasks.append(run_userbot())
+            print(f"🤖 {BRAND_NAME} Userbot qo'shildi")
+        except Exception as ub_err:
+            print(f"⚠️  Userbot yuklanmadi (web server davom etadi): {ub_err}")
     else:
         print("⚠️  SESSION_STRING topilmadi — Userbot o'chirilgan")
     
